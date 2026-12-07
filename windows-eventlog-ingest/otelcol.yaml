@@ -46,6 +46,11 @@ receivers:
     exclude_providers:
       - otelcol-contrib
 
+    # Uncomment to keep the original event XML in the log.record.original
+    # attribute, for audits or forensics. Every event then also carries
+    # its full XML, which adds considerably to its stored size.
+    # include_log_record_original: true
+
   windows_event_log/system:
     channel: System
     start_at: end
@@ -55,6 +60,7 @@ receivers:
       max_elapsed_time: 0
     resolve_sids:
       enabled: true
+    # include_log_record_original: true
 
   # TODO: enable to ingest the Security channel. Reading it requires
   # administrative rights (the service installed by the MSI runs as
@@ -117,7 +123,7 @@ processors:
   # https://opentelemetry.io/docs/specs/otel/logs/data-model-appendix/#windows-event-log
   # Names below winlog.* follow Winlogbeat where it has one.
   #
-  # Resource attributes (service.name, host.name, process.pid) are staged
+  # Resource attributes (service.name, host.name) are staged
   # as log attributes and promoted by groupbyattrs below: the receiver
   # emits all events under one shared resource, so setting resource
   # attributes per event here would overwrite them for every other event
@@ -144,7 +150,9 @@ processors:
       - set(log.attributes["host.name"], log.body["computer"])
         where IsString(log.body["computer"]) and log.body["computer"] != ""
 
-      - set(log.attributes["process.pid"], log.body["execution"]["process_id"])
+      # The process that wrote the event (often a system process such as
+      # lsass.exe), not necessarily its subject, so it stays per event.
+      - set(log.attributes["winlog.process.pid"], log.body["execution"]["process_id"])
         where log.body["execution"]["process_id"] != nil and
             log.body["execution"]["process_id"] > 0
       - set(log.attributes["thread.id"], log.body["execution"]["thread_id"])
@@ -284,7 +292,6 @@ processors:
     keys:
       - service.name
       - host.name
-      - process.pid
 
 exporters:
 
