@@ -76,6 +76,12 @@ processors:
 
       # Service identity.
       #
+      # These attributes are staged as log attributes and promoted to the
+      # resource by groupbyattrs/journald below. The receiver groups records
+      # by the resource it derives (host, _PID and its /proc-resolved
+      # executable), so setting resource attributes per record here would
+      # let one record's value stand for the whole group.
+      #
       # Netdata keys its log streams on (service.namespace, service.name),
       # so service.name must stay low-cardinality: only static unit names
       # qualify, not template instances (name contains "@", e.g.
@@ -89,55 +95,57 @@ processors:
       # template instances, sockets, timers) falls back to the program
       # name reported as SYSLOG_IDENTIFIER.
 
-      - set(resource.attributes["service.name"],
+      - set(log.attributes["service.name"],
             log.attributes["journald._SYSTEMD_USER_UNIT"])
         where log.attributes["journald._SYSTEMD_USER_UNIT"] != nil and IsMatch(
             log.attributes["journald._SYSTEMD_USER_UNIT"], "^[^@]*\\.service$")
 
-      - set(resource.attributes["service.name"],
+      - set(log.attributes["service.name"],
             log.attributes["journald._SYSTEMD_UNIT"])
-        where resource.attributes["service.name"] == nil and IsMatch(
+        where log.attributes["service.name"] == nil and IsMatch(
             log.attributes["journald._SYSTEMD_UNIT"], "^[^@]*\\.service$")
 
-      - replace_pattern(resource.attributes["service.name"], "\\.service$", "")
-        where resource.attributes["service.name"] != nil
+      - replace_pattern(log.attributes["service.name"], "\\.service$", "")
+        where log.attributes["service.name"] != nil
 
-      - set(resource.attributes["service.name"],
+      - set(log.attributes["service.name"],
             log.attributes["syslog.identifier"])
-        where resource.attributes["service.name"] == nil and IsMatch(
+        where log.attributes["service.name"] == nil and IsMatch(
             log.attributes["syslog.identifier"], "^.+$")
 
       # Gap-fill semconv mappings for well-known journald fields that the
       # receiver's own conversion does not cover (see
       # https://www.freedesktop.org/software/systemd/man/latest/systemd.journal-fields.html).
       #
-      # The source `journald.*` attributes are deliberately kept so the
-      # original field values remain available for drill-down.
+      # Staged, and promoted by groupbyattrs/journald, for the same
+      # per-record reason as above. The source `journald.*` attributes are
+      # deliberately kept so the original field values remain available
+      # for drill-down.
 
       # _MACHINE_ID is the stable machine ID of the host.
-      - set(resource.attributes["host.id"],
+      - set(log.attributes["host.id"],
             log.attributes["journald._MACHINE_ID"])
-        where resource.attributes["host.id"] == nil and IsMatch(
+        where log.attributes["host.id"] == nil and IsMatch(
             log.attributes["journald._MACHINE_ID"], "^[0-9a-f]{32}$")
 
       # _UID is the numeric (effective) UID of the sending process.
-      - set(resource.attributes["process.user.id"],
+      - set(log.attributes["process.user.id"],
             Int(log.attributes["journald._UID"]))
         where IsMatch(log.attributes["journald._UID"], "^[0-9]+$")
 
       # _SYSTEMD_CGROUP is the control group path of the sending process.
-      - set(resource.attributes["process.linux.cgroup"],
+      - set(log.attributes["process.linux.cgroup"],
             log.attributes["journald._SYSTEMD_CGROUP"])
-        where resource.attributes["process.linux.cgroup"] == nil and IsMatch(
+        where log.attributes["process.linux.cgroup"] == nil and IsMatch(
             log.attributes["journald._SYSTEMD_CGROUP"], "^/")
 
       # _SYSTEMD_INVOCATION_ID uniquely identifies this start of the unit,
       # matching the service.instance.id definition of instances of the
       # same service that exist at the same time. Journald stores it as a
       # 32 hex digit string (or UUID syntax).
-      - set(resource.attributes["service.instance.id"],
+      - set(log.attributes["service.instance.id"],
             log.attributes["journald._SYSTEMD_INVOCATION_ID"])
-        where resource.attributes["service.instance.id"] == nil and (IsMatch(
+        where log.attributes["service.instance.id"] == nil and (IsMatch(
             log.attributes["journald._SYSTEMD_INVOCATION_ID"], "^[0-9a-f]{32}$") or IsMatch(
             log.attributes["journald._SYSTEMD_INVOCATION_ID"],
             "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"))
@@ -147,6 +155,16 @@ processors:
       - delete_key(log.attributes, "journald.__MONOTONIC_TIMESTAMP")
       - delete_key(log.attributes, "journald.__SEQNUM")
       - delete_key(log.attributes, "journald.__SEQNUM_ID")
+
+  # Promote the staged identity attributes to the resource, splitting
+  # records with different values into separate resources.
+  groupbyattrs/journald:
+    keys:
+      - service.name
+      - host.id
+      - process.user.id
+      - process.linux.cgroup
+      - service.instance.id
 
 exporters:
 
@@ -179,5 +197,5 @@ service:
 
     logs:
       receivers: [journald]
-      processors: [transform/journald, batch]
+      processors: [transform/journald, groupbyattrs/journald, batch]
       exporters: [otlp, debug]
