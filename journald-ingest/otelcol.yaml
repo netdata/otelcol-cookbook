@@ -81,10 +81,9 @@ processors:
 
   # Optional tuning: a smaller timeout shrinks the records held in memory
   # by the batch processor (and thus what a crash can lose, see the README)
-  # at the cost of more, smaller requests:
-  #
-  # timeout: 1s
+  # at the cost of more, smaller requests.
   batch:
+    # timeout: 1s
 
   transform/journald:
 
