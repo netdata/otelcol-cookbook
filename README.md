@@ -29,8 +29,10 @@ Start-Process msiexec.exe -Wait -ArgumentList '/i otelcol-contrib_0.165.0_window
 
 The service starts right away. After later changes to `C:\ProgramData\OpenTelemetry Collector\config.yaml`, run `Restart-Service otelcol-contrib`.
 
+To upgrade, run only the `msiexec` line, with the newer MSI: re-running the `Copy-Item` line would overwrite the live configuration, which you are meant to edit in place.
+
 > [!WARNING]
-> Run the same command, with the newer MSI, to upgrade. An upgrade without `COLLECTOR_SVC_ARGS` switches the service back to the stock configuration: it then sends nothing to Netdata, and it listens for OTLP and Jaeger traffic on all network interfaces. Running the same MSI again does not change the service; to recover, uninstall it (`msiexec /x <msi> /qn`) and install it again with the command above. The installer leaves your configuration and anything else the Collector keeps in `%ProgramData%` alone.
+> An upgrade without `COLLECTOR_SVC_ARGS` switches the service back to the stock configuration: it then sends nothing to Netdata, and it listens for OTLP and Jaeger traffic on all network interfaces. Running the same MSI again does not change the service; to recover, uninstall it (`msiexec /x <msi> /qn`) and install it again with the command above. The installer leaves your configuration and anything else the Collector keeps in `%ProgramData%` alone.
 
 The service writes its own log messages to the Application event log, under the `otelcol-contrib` source.
 
