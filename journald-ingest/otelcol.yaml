@@ -79,11 +79,13 @@ processors:
         conditions:
           - 'log.attributes["journald._SYSTEMD_UNIT"] == "otelcol-contrib.service"'
 
-  # Optional tuning: a smaller timeout shrinks the records held in memory
-  # by the batch processor (and thus what a crash can lose, see the README)
-  # at the cost of more, smaller requests.
+  # The batch processor accumulates records in memory before exporting, so
+  # a collector crash can lose whatever it holds at that moment. A one
+  # second timeout bounds that window to roughly a second of entries, at
+  # the cost of more, smaller requests; raise it for better batching if
+  # that tradeoff suits you.
   batch:
-    # timeout: 1s
+    timeout: 1s
 
   transform/journald:
 
@@ -131,7 +133,7 @@ processors:
       - set(log.attributes["service.name"],
             log.attributes["syslog.identifier"])
         where log.attributes["service.name"] == nil and IsMatch(
-            log.attributes["syslog.identifier"], "^.+$")
+            log.attributes["syslog.identifier"], ".")
 
       # Gap-fill semconv mappings for well-known journald fields that the
       # receiver's own conversion does not cover (see
@@ -169,6 +171,15 @@ processors:
             log.attributes["journald._SYSTEMD_INVOCATION_ID"], "^[0-9a-f]{32}$") or IsMatch(
             log.attributes["journald._SYSTEMD_INVOCATION_ID"],
             "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"))
+
+      # __CURSOR is a stable per-entry identifier: mapped to its semconv
+      # counterpart so consumers can deduplicate at-least-once delivery
+      # (records sharing a log.record.uid are duplicates of each other;
+      # combine with the resource's host.id for global uniqueness).
+      - set(log.attributes["log.record.uid"],
+            log.attributes["journald.__CURSOR"])
+        where log.attributes["log.record.uid"] == nil and IsMatch(
+            log.attributes["journald.__CURSOR"], ".")
 
       # Drop per-entry bookkeeping fields with no analytical value.
       - delete_key(log.attributes, "journald.__CURSOR")
