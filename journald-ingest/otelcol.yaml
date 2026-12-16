@@ -81,10 +81,10 @@ processors:
         conditions:
           - 'log.attributes["journald._SYSTEMD_UNIT"] == "otelcol-contrib.service"'
 
-  # (No batch processor: the otlp exporter batches internally, see
-  # sending_queue.batch below. Keeping records in the exporter's
-  # disk-backed queue instead of a processor's memory is what makes the
-  # delivery guarantees in the README hold across crashes and restarts.)
+  # (No batch processor here: it accumulates records in memory before the
+  # queue has them, so they are lost on a crash, and its shutdown path
+  # hung the stop for the full systemd timeout when the queue was full.
+  # The otlp exporter batches internally instead, see sending_queue.batch.)
 
   transform/journald:
 
@@ -224,14 +224,18 @@ exporters:
       # Block (pausing the pipeline and, through it, the journal reader)
       # when the queue is full, instead of rejecting new data: the journal
       # itself keeps the backlog on disk while the Netdata Agent is
-      # unreachable. Size queue_size (default 1000 records) above the
-      # backlog you expect during outages.
+      # unreachable. The journal is the outage buffer; queue_size (default
+      # 1000 records) only sets how far ahead the exporter pulls, and caps
+      # what a stop during an outage can cost (see the README).
       block_on_overflow: true
-      # Batching happens inside the exporter, after each record is
-      # persisted to the queue on disk: records are already durable
-      # before they sit in memory waiting to be flushed as a batch. The
-      # section must be present for the internal batcher to be used;
-      # these are the defaults (upstream will enable them globally).
+      # Batching happens inside the exporter, after each record has been
+      # persisted to the queue on disk: records are durable before they
+      # are ever put on the wire, and batches held in memory while being
+      # retried are re-queued when the Collector restarts. The one case
+      # that is not recovered is the shutdown drain of a stop during an
+      # outage (see the README). The section must be present for the
+      # internal batcher to be used; these are its defaults (upstream
+      # plans to enable internal batching globally).
       batch:
         flush_timeout: 200ms
         min_size: 8192
