@@ -1,0 +1,254 @@
+---
+
+# OpenTelemetry configuration for ingesting systemd journal messages into Netdata.
+#
+# The journald receiver follows the journal through the journalctl binary and
+# passes the entries as OTLP logs to Netdata's OpenTelemetry Plugin.
+
+receivers:
+
+  journald:
+
+    # Map well-known journald fields to OpenTelemetry Semantic Convention
+    # attributes (requires OpenTelemetry Collector Contrib >= v0.162.0):
+    # MESSAGE becomes the log body, PRIORITY sets the severity, and fields
+    # such as _HOSTNAME, _PID, _EXE and CODE_* become semconv attributes.
+    # All other fields are kept as `journald.<FIELD>` log attributes.
+    convert_to_semantic_conventions: true
+
+    # Start at the end of the journal and follow new entries. "beginning"
+    # replays the entire retained journal, not just the current boot, and
+    # only takes effect while no cursor is stored: delete the cursor
+    # directory to force a full replay again.
+    start_at: end
+
+    # Minimum message priority. The default (info) does not ingest debug
+    # messages; uncomment to ingest everything.
+    # priority: debug
+
+    # Optionally restrict which units are ingested. These are passed to
+    # journalctl as --unit arguments / structured matches.
+    # TODO: enable to cut down on volume.
+    # units:
+    #   - sshd.service
+    #   - nginx.service
+    # matches:
+    #   - _TRANSPORT: driver
+
+    # Persist the read cursor so restarts resume where they left off
+    # (at-least-once). Without storage, the cursor is kept in memory only.
+    storage: file_storage/journald
+
+    # The receiver persists its journal cursor only after each read batch
+    # has been written downstream (v0.166.0 or newer), so records already
+    # handed to the pipeline are safe across restarts. The receiver's own
+    # re-read covers anything still in flight. The stanza retry is
+    # disabled by default; enabling it makes a failed write retry forever
+    # instead of dropping the entry, so nothing is lost while the journal
+    # reader is blocked or the pipeline errors.
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 0
+
+extensions:
+
+  file_storage/journald:
+    # TODO: choose cursor location, a persistent and writable directory.
+    # The .deb/.rpm package owns /var/lib/otelcol-contrib for its service
+    # user; create a subdirectory there for the cursor.
+    #
+    # directory: /var/lib/otelcol-contrib/journald
+    directory: /tmp/otelcol_filestorage_journald
+    create_directory: true
+
+  file_storage/otlp_sending_queue:
+    # TODO: choose queue location (same advice as the cursor above)
+    #
+    # directory: /var/lib/otelcol-contrib/journald-otlp-sending-queue
+    directory: /tmp/otelcol_filestorage_journald_otlp_sending_queue
+    create_directory: true
+
+processors:
+
+  # Drop the Collector's own journal entries: as a systemd service its log
+  # output lands in the journal under otelcol-contrib.service and would be
+  # read back as ordinary logs, including its error messages during an
+  # outage. Remove this processor to ingest the Collector's own entries.
+  filter/journald_own_unit:
+    error_mode: ignore
+    log_conditions:
+      - context: log
+        conditions:
+          - 'log.attributes["journald._SYSTEMD_UNIT"] == "otelcol-contrib.service"'
+
+  # (No batch processor here: it accumulates records in memory before the
+  # queue has them, so they are lost on a crash, and its shutdown path
+  # hung the stop for the full systemd timeout when the queue was full.
+  # The otlp exporter batches internally instead, see sending_queue.batch.)
+
+  transform/journald:
+
+    error_mode: ignore
+    log_statements:
+
+      # Service identity.
+      #
+      # These attributes are staged as log attributes and promoted to the
+      # resource by groupbyattrs/journald below. The receiver groups records
+      # by the resource it derives (host, _PID and its /proc-resolved
+      # executable), so setting resource attributes per record here would
+      # let one record's value stand for the whole group.
+      #
+      # Netdata keys its log streams on (service.namespace, service.name),
+      # so service.name must stay low-cardinality: only static unit names
+      # qualify, not template instances (name contains "@", e.g.
+      # polkit-agent-helper@1234-...service), generated scope units
+      # (kitty-12345.scope, app-...scope), nor transient units created by
+      # systemd-run without --unit (name starts with "run-", e.g.
+      # run-p5140-i9601753.service), whose per-session identifiers would
+      # create an unbounded number of streams. The `.service` suffix is
+      # dropped: sshd.service becomes the service sshd.
+      #
+      # The user manager unit takes precedence over the user@<uid>.service
+      # system unit it runs in. Everything else (kernel entries, scopes,
+      # template instances, sockets, timers) falls back to the program
+      # name reported as SYSLOG_IDENTIFIER.
+
+      - set(log.attributes["service.name"],
+            log.attributes["journald._SYSTEMD_USER_UNIT"])
+        where log.attributes["journald._SYSTEMD_USER_UNIT"] != nil and not IsMatch(
+            log.attributes["journald._SYSTEMD_USER_UNIT"], "^run-") and IsMatch(
+            log.attributes["journald._SYSTEMD_USER_UNIT"], "^[^@]*\\.service$")
+
+      - set(log.attributes["service.name"],
+            log.attributes["journald._SYSTEMD_UNIT"])
+        where log.attributes["service.name"] == nil and not IsMatch(
+            log.attributes["journald._SYSTEMD_UNIT"], "^run-") and IsMatch(
+            log.attributes["journald._SYSTEMD_UNIT"], "^[^@]*\\.service$")
+
+      - replace_pattern(log.attributes["service.name"], "\\.service$", "")
+        where log.attributes["service.name"] != nil
+
+      - set(log.attributes["service.name"],
+            log.attributes["syslog.identifier"])
+        where log.attributes["service.name"] == nil and IsMatch(
+            log.attributes["syslog.identifier"], ".")
+
+      # Gap-fill semconv mappings for well-known journald fields that the
+      # receiver's own conversion does not cover (see
+      # https://www.freedesktop.org/software/systemd/man/latest/systemd.journal-fields.html).
+      #
+      # Staged, and promoted by groupbyattrs/journald, for the same
+      # per-record reason as above. The source `journald.*` attributes are
+      # deliberately kept so the original field values remain available
+      # for drill-down.
+
+      # _MACHINE_ID is the stable machine ID of the host.
+      - set(log.attributes["host.id"],
+            log.attributes["journald._MACHINE_ID"])
+        where log.attributes["host.id"] == nil and IsMatch(
+            log.attributes["journald._MACHINE_ID"], "^[0-9a-f]{32}$")
+
+      # _UID is the numeric (effective) UID of the sending process.
+      - set(log.attributes["process.user.id"],
+            Int(log.attributes["journald._UID"]))
+        where IsMatch(log.attributes["journald._UID"], "^[0-9]+$")
+
+      # _SYSTEMD_CGROUP is the control group path of the sending process.
+      - set(log.attributes["process.linux.cgroup"],
+            log.attributes["journald._SYSTEMD_CGROUP"])
+        where log.attributes["process.linux.cgroup"] == nil and IsMatch(
+            log.attributes["journald._SYSTEMD_CGROUP"], "^/")
+
+      # _SYSTEMD_INVOCATION_ID uniquely identifies this start of the unit,
+      # matching the service.instance.id definition of instances of the
+      # same service that exist at the same time. Journald stores it as a
+      # 32 hex digit string (or UUID syntax).
+      - set(log.attributes["service.instance.id"],
+            log.attributes["journald._SYSTEMD_INVOCATION_ID"])
+        where log.attributes["service.instance.id"] == nil and (IsMatch(
+            log.attributes["journald._SYSTEMD_INVOCATION_ID"], "^[0-9a-f]{32}$") or IsMatch(
+            log.attributes["journald._SYSTEMD_INVOCATION_ID"],
+            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"))
+
+      # __CURSOR is a stable per-entry identifier: mapped to its semconv
+      # counterpart so consumers can deduplicate at-least-once delivery
+      # (records sharing a log.record.uid are duplicates of each other;
+      # combine with the resource's host.id for global uniqueness).
+      - set(log.attributes["log.record.uid"],
+            log.attributes["journald.__CURSOR"])
+        where log.attributes["log.record.uid"] == nil and IsMatch(
+            log.attributes["journald.__CURSOR"], ".")
+
+      # Drop per-entry bookkeeping fields with no analytical value.
+      - delete_key(log.attributes, "journald.__CURSOR")
+      - delete_key(log.attributes, "journald.__MONOTONIC_TIMESTAMP")
+      - delete_key(log.attributes, "journald.__SEQNUM")
+      - delete_key(log.attributes, "journald.__SEQNUM_ID")
+
+  # Promote the staged identity attributes to the resource, splitting
+  # records with different values into separate resources.
+  groupbyattrs/journald:
+    keys:
+      - service.name
+      - host.id
+      - process.user.id
+      - process.linux.cgroup
+      - service.instance.id
+
+exporters:
+
+  # The debug exporter writes every record to the Collector's own log. When
+  # running as a systemd service that log goes into the journal, which the
+  # receiver then reads back: the Collector would ingest its own output.
+  # Enable it only when running the Collector interactively from a console.
+  #
+  # debug:
+  #   verbosity: detailed
+
+  otlp:
+    endpoint: localhost:4317
+    tls:
+      insecure: true
+
+    # Buffer batches on disk so they survive collector restarts, and never
+    # give up on delivery: the default retry budget (5 minutes) discards
+    # queued batches when Netdata is unreachable for longer.
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 0
+
+    sending_queue:
+      enabled: true
+      storage: file_storage/otlp_sending_queue
+      # Block (pausing the pipeline and, through it, the journal reader)
+      # when the queue is full, instead of rejecting new data: the journal
+      # itself keeps the backlog on disk while the Netdata Agent is
+      # unreachable. The journal is the outage buffer; queue_size (default
+      # 1000 records) only sets how far ahead the exporter pulls, and caps
+      # what a stop during an outage can cost (see the README).
+      block_on_overflow: true
+      # Batching happens inside the exporter, after each record has been
+      # persisted to the queue on disk: records are durable before they
+      # are ever put on the wire, and batches held in memory while being
+      # retried are re-queued when the Collector restarts. The one case
+      # that is not recovered is the shutdown drain of a stop during an
+      # outage (see the README). The section must be present for the
+      # internal batcher to be used; these are its defaults (upstream
+      # plans to enable internal batching globally).
+      batch:
+        flush_timeout: 200ms
+        min_size: 8192
+
+service:
+
+  extensions:
+    - file_storage/journald
+    - file_storage/otlp_sending_queue
+
+  pipelines:
+
+    logs:
+      receivers: [journald]
+      processors: [filter/journald_own_unit, transform/journald, groupbyattrs/journald]
+      exporters: [otlp]
