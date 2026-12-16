@@ -39,11 +39,13 @@ receivers:
     # (at-least-once). Without storage, the cursor is kept in memory only.
     storage: file_storage/journald
 
-    # The receiver advances the journal cursor before batches are handed
-    # downstream, so retries must never give up: with the default 5 minute
-    # budget the batch is discarded once it is exhausted, and the cursor
-    # has already moved past those entries. max_elapsed_time: 0 keeps
-    # retrying until delivery succeeds.
+    # The receiver persists its journal cursor only after each read batch
+    # has been written downstream (v0.166.0 or newer), so records already
+    # handed to the pipeline are safe across restarts. The receiver's own
+    # re-read covers anything still in flight. The stanza retry is
+    # disabled by default; enabling it makes a failed write retry forever
+    # instead of dropping the entry, so nothing is lost while the journal
+    # reader is blocked or the pipeline errors.
     retry_on_failure:
       enabled: true
       max_elapsed_time: 0
@@ -62,8 +64,8 @@ extensions:
   file_storage/otlp_sending_queue:
     # TODO: choose queue location (same advice as the cursor above)
     #
-    # directory: /var/lib/otelcol-contrib/otlp_sending_queue
-    directory: /tmp/otelcol_filestorage_otlp_sending_queue
+    # directory: /var/lib/otelcol-contrib/journald-otlp-sending-queue
+    directory: /tmp/otelcol_filestorage_journald_otlp_sending_queue
     create_directory: true
 
 processors:
@@ -79,13 +81,10 @@ processors:
         conditions:
           - 'log.attributes["journald._SYSTEMD_UNIT"] == "otelcol-contrib.service"'
 
-  # The batch processor accumulates records in memory before exporting, so
-  # a collector crash can lose whatever it holds at that moment. A one
-  # second timeout bounds that window to roughly a second of entries, at
-  # the cost of more, smaller requests; raise it for better batching if
-  # that tradeoff suits you.
-  batch:
-    timeout: 1s
+  # (No batch processor: the otlp exporter batches internally, see
+  # sending_queue.batch below. Keeping records in the exporter's
+  # disk-backed queue instead of a processor's memory is what makes the
+  # delivery guarantees in the README hold across crashes and restarts.)
 
   transform/journald:
 
@@ -225,8 +224,17 @@ exporters:
       # Block (pausing the pipeline and, through it, the journal reader)
       # when the queue is full, instead of rejecting new data: the journal
       # itself keeps the backlog on disk while the Netdata Agent is
-      # unreachable. Raise queue_size to buffer longer without pausing.
+      # unreachable. Size queue_size (default 1000 records) above the
+      # backlog you expect during outages.
       block_on_overflow: true
+      # Batching happens inside the exporter, after each record is
+      # persisted to the queue on disk: records are already durable
+      # before they sit in memory waiting to be flushed as a batch. The
+      # section must be present for the internal batcher to be used;
+      # these are the defaults (upstream will enable them globally).
+      batch:
+        flush_timeout: 200ms
+        min_size: 8192
 
 service:
 
@@ -238,5 +246,5 @@ service:
 
     logs:
       receivers: [journald]
-      processors: [filter/journald_own_unit, transform/journald, groupbyattrs/journald, batch]
+      processors: [filter/journald_own_unit, transform/journald, groupbyattrs/journald]
       exporters: [otlp]
